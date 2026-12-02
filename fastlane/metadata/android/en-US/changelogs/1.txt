@@ -1,1 +1,1 @@
-First Motion Anchor release with English, Russian and Polish, dark and OLED black themes, customizable markers and images, optional GPS trip detection, and Android 4.1 compatibility.
+First Motion Anchor release (v0.1.0): customizable markers (dots, rings, diamonds, stars, horizon line, custom image), HSV color & dynamic OLED black/dark/light themes, travel-direction GPS flow, high-refresh-rate pacing, Quick Settings tile, optional background trip detection, EN/RU/PL languages, and Android 4.1+ support.
