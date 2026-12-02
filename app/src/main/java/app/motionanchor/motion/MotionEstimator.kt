@@ -30,7 +30,9 @@ import kotlin.math.sqrt
  * the world, driving the horizontal and vertical scroll of the dot grid.
  *
  * [forwardSpeed] is the signed travel speed (m/s) along the horizontal direction the user faces
- * through the screen: positive while moving forward, negative while reversing.
+ * through the screen: positive while moving forward, negative while moving backward.
+ * [rightSpeed] is the signed travel speed (m/s) to the user's leveled right: positive when the
+ * vehicle moves right across the screen, negative when it moves left.
  *
  * One instance is reused for every sensor event, so it is only valid during the callback.
  */
@@ -42,6 +44,7 @@ class MotionVector {
     var yawRateRps = 0f
     var pitchRateRps = 0f
     var forwardSpeed = 0f
+    var rightSpeed = 0f
 }
 
 /**
@@ -55,13 +58,21 @@ class MotionEstimator(context: Context, private val onMotion: (MotionVector) -> 
     private val display = (context.getSystemService(Context.WINDOW_SERVICE) as WindowManager).defaultDisplay
     private val accelerometer = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
     private val linearAccel = sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
-    // Only world-up and rotation about it are used, both independent of compass heading. The game
-    // rotation vector leaves the magnetometer off, which saves power and ignores the magnetic
-    // disturbances common inside vehicles. Fall back to the geomagnetic one where it is missing.
+    // Primary orientation uses the game rotation vector (magnetometer off) so roll, yaw, and pitch
+    // stay smooth and immune to magnetic disturbances inside vehicles. Fall back to the geomagnetic
+    // rotation vector where it is missing.
     private val rotationVector =
         (if (Build.VERSION.SDK_INT >= 18) sensorManager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR) else null)
             ?: sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
     private val rotationType = rotationVector?.type ?: -1
+    // Registered only while GPS travel flow is enabled, solely to align the gyro horizontal frame
+    // to true north so markers scroll in the true travel direction regardless of seating angle.
+    private val geomagneticVector =
+        if (rotationType == Sensor.TYPE_GAME_ROTATION_VECTOR) {
+            sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+        } else {
+            null
+        }
     private val gyroscope = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
 
     private val motion = MotionVector()
@@ -71,11 +82,17 @@ class MotionEstimator(context: Context, private val onMotion: (MotionVector) -> 
     private var rotationCheckedAtMs = 0L
 
     private val rotationMatrix = FloatArray(9)
+    private val geoRotationMatrix = FloatArray(9)
+    private val forwardAxis = FloatArray(3)
     private val gravity = FloatArray(3)
     private var hasRotation = false
     private var hasGravity = false
     private var useRawAcceleration = false
     private var useGravityOrientation = false
+    private var started = false
+    private var headingTracking = false
+    private var headingRegistered = false
+    private var magneticDeclinationRad = 0f
 
     private var filteredX = 0f
     private var filteredY = 0f
@@ -105,6 +122,12 @@ class MotionEstimator(context: Context, private val onMotion: (MotionVector) -> 
                 rotationType -> {
                     SensorManager.getRotationMatrixFromVector(rotationMatrix, event.values)
                     hasRotation = true
+                    if (rotationType == Sensor.TYPE_ROTATION_VECTOR && headingTracking) {
+                        updateGeomagneticHeading(event, sameAsPrimary = true)
+                    }
+                }
+                Sensor.TYPE_ROTATION_VECTOR -> {
+                    if (hasRotation) updateGeomagneticHeading(event, sameAsPrimary = false)
                 }
                 Sensor.TYPE_LINEAR_ACCELERATION -> {
                     if (!hasRotation && !hasGravity) return
@@ -117,6 +140,28 @@ class MotionEstimator(context: Context, private val onMotion: (MotionVector) -> 
             }
         }
         override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+    }
+
+    private fun updateGeomagneticHeading(event: SensorEvent, sameAsPrimary: Boolean) {
+        if (event.accuracy == SensorManager.SENSOR_STATUS_NO_CONTACT) return
+        if (event.values.size >= 5 && event.values[4] > MAX_HEADING_ACCURACY_RAD) return
+        val reliable = event.accuracy != SensorManager.SENSOR_STATUS_UNRELIABLE
+        val nowMs = SystemClock.elapsedRealtime()
+        if (sameAsPrimary) {
+            forward.onWorldHeading(magneticDeclinationRad, nowMs, reliable)
+            return
+        }
+        SensorManager.getRotationMatrixFromVector(geoRotationMatrix, event.values)
+        // Device-frame vector of gyro-world +Y is row 1 of rotationMatrix; project into magnetic
+        // East (+X) and North (+Y) to obtain the scalar yaw alignment between the two frames.
+        val g1x = rotationMatrix[3]
+        val g1y = rotationMatrix[4]
+        val g1z = rotationMatrix[5]
+        val mEast = geoRotationMatrix[0] * g1x + geoRotationMatrix[1] * g1y + geoRotationMatrix[2] * g1z
+        val mNorth = geoRotationMatrix[3] * g1x + geoRotationMatrix[4] * g1y + geoRotationMatrix[5] * g1z
+        if (mEast * mEast + mNorth * mNorth > 0.25f) {
+            forward.onWorldHeading(atan2(mEast, mNorth) + magneticDeclinationRad, nowMs, reliable)
+        }
     }
 
     private fun updateGravity(values: FloatArray, time: Long) {
@@ -159,7 +204,17 @@ class MotionEstimator(context: Context, private val onMotion: (MotionVector) -> 
         // gyro handler (it typically ticks faster than accel).
         lastAccelMagSq = hx * hx + hy * hy + hz * hz
 
-        forward.integrate(forwardComponent(hx, hy, hz, ux, uy, uz), dt, SystemClock.elapsedRealtime())
+        val nowMs = SystemClock.elapsedRealtime()
+        if (hasRotation) {
+            val aGx = rotationMatrix[0] * ax + rotationMatrix[1] * ay + rotationMatrix[2] * az
+            val aGy = rotationMatrix[3] * ax + rotationMatrix[4] * ay + rotationMatrix[5] * az
+            forward.integrate2d(aGx, aGy, dt, nowMs)
+        } else if (computeForwardAxis(ux, uy, uz)) {
+            val along = hx * forwardAxis[0] + hy * forwardAxis[1] + hz * forwardAxis[2]
+            forward.integrate(along, dt, nowMs)
+        } else {
+            forward.integrate(0f, dt, nowMs)
+        }
 
         val projLenSq = ux * ux + uy * uy
         if (projLenSq > FLAT_ROLL_GUARD_SQ) {
@@ -170,12 +225,12 @@ class MotionEstimator(context: Context, private val onMotion: (MotionVector) -> 
     }
 
     /**
-     * The part of the horizontal acceleration (hx, hy, hz) along the horizontal direction the
-     * user looks through the screen. Held upright that is straight into the screen (device -Z);
-     * lying flat it is toward the top edge of the screen. In between both are blended, weighted
-     * so each one fades out exactly where it degenerates.
+     * Computes the unit horizontal direction the user looks through the screen in device
+     * coordinates, writing it into [forwardAxis]. Held upright that is straight into the screen
+     * (device -Z); lying flat it is toward the top edge of the screen. In between both are
+     * blended so each one fades out where it degenerates.
      */
-    private fun forwardComponent(hx: Float, hy: Float, hz: Float, ux: Float, uy: Float, uz: Float): Float {
+    private fun computeForwardAxis(ux: Float, uy: Float, uz: Float): Boolean {
         // Screen-up in device coordinates for the current display rotation.
         val (sx, sy) = when (displayRotation) {
             Surface.ROTATION_90 -> -1f to 0f
@@ -190,13 +245,44 @@ class MotionEstimator(context: Context, private val onMotion: (MotionVector) -> 
         val fy = uz * uy + weight * (sy - sUp * uy)
         val fz = uz * uz - 1f + weight * (-sUp * uz)
         val lenSq = fx * fx + fy * fy + fz * fz
-        if (lenSq < 1e-4f) return 0f
-        return (hx * fx + hy * fy + hz * fz) / sqrt(lenSq)
+        if (lenSq < 1e-4f) return false
+        val invLen = 1f / sqrt(lenSq)
+        forwardAxis[0] = fx * invLen
+        forwardAxis[1] = fy * invLen
+        forwardAxis[2] = fz * invLen
+        return true
     }
 
-    /** Speed from a location fix, which corrects the drift of the integrated acceleration. */
-    fun onLocationSpeed(metersPerSecond: Float?) {
-        forward.onLocationSpeed(metersPerSecond, SystemClock.elapsedRealtime())
+    /** Enables or disables geomagnetic heading alignment used by GPS travel flow. */
+    fun setHeadingTracking(enabled: Boolean) {
+        if (headingTracking == enabled) return
+        headingTracking = enabled
+        syncHeadingSensor()
+    }
+
+    /** Sets local magnetic declination (radians, positive east of true north). */
+    fun onMagneticDeclination(radians: Float) {
+        if (radians.isFinite()) magneticDeclinationRad = radians
+    }
+
+    /** Speed and optional true bearing (rad clockwise from north) from a location fix. */
+    fun onLocationMotion(metersPerSecond: Float?, bearingRadians: Float?) {
+        var fGx = 0f
+        var fGy = 1f
+        if (hasRotation && computeForwardAxis(rotationMatrix[6], rotationMatrix[7], rotationMatrix[8])) {
+            val fx = forwardAxis[0]
+            val fy = forwardAxis[1]
+            val fz = forwardAxis[2]
+            fGx = rotationMatrix[0] * fx + rotationMatrix[1] * fy + rotationMatrix[2] * fz
+            fGy = rotationMatrix[3] * fx + rotationMatrix[4] * fy + rotationMatrix[5] * fz
+        }
+        forward.onLocationMotion(
+            metersPerSecond = metersPerSecond,
+            bearingRadians = bearingRadians,
+            forwardGx = fGx,
+            forwardGy = fGy,
+            nowMs = SystemClock.elapsedRealtime(),
+        )
     }
 
     private fun updateGyro(gx: Float, gy: Float, gz: Float, tsNs: Long) {
@@ -284,23 +370,65 @@ class MotionEstimator(context: Context, private val onMotion: (MotionVector) -> 
         motion.rollRadians = roll
         motion.yawRateRps = deadband(filteredYawRate, GYRO_DEADBAND_RPS)
         motion.pitchRateRps = deadband(filteredPitchRate, GYRO_DEADBAND_RPS)
-        motion.forwardSpeed = forward.speed
+        if (hasRotation) {
+            val ux = rotationMatrix[6]
+            val uy = rotationMatrix[7]
+            val uz = rotationMatrix[8]
+            if (computeForwardAxis(ux, uy, uz)) {
+                val fx = forwardAxis[0]
+                val fy = forwardAxis[1]
+                val fz = forwardAxis[2]
+                // User's leveled rightward horizontal unit vector: R = F × U.
+                val rx = fy * uz - fz * uy
+                val ry = fz * ux - fx * uz
+                val rz = fx * uy - fy * ux
+                // Transform gyro-world horizontal velocity into device frame: v_dev = R^T * v_G.
+                val vGx = forward.vx
+                val vGy = forward.vy
+                val vdx = rotationMatrix[0] * vGx + rotationMatrix[3] * vGy
+                val vdy = rotationMatrix[1] * vGx + rotationMatrix[4] * vGy
+                val vdz = rotationMatrix[2] * vGx + rotationMatrix[5] * vGy
+                motion.forwardSpeed = vdx * fx + vdy * fy + vdz * fz
+                motion.rightSpeed = vdx * rx + vdy * ry + vdz * rz
+            } else {
+                motion.forwardSpeed = 0f
+                motion.rightSpeed = 0f
+            }
+        } else {
+            motion.forwardSpeed = forward.speed
+            motion.rightSpeed = 0f
+        }
         onMotion(motion)
     }
 
     fun start() {
+        started = true
         displayRotation = display.rotation
         rotationCheckedAtMs = SystemClock.uptimeMillis()
         useRawAcceleration = !register(linearAccel)
         useGravityOrientation = !register(rotationVector)
         if (useRawAcceleration || useGravityOrientation) register(accelerometer)
         register(gyroscope)
+        syncHeadingSensor()
+    }
+
+    private fun syncHeadingSensor() {
+        val sensor = geomagneticVector ?: return
+        val want = started && headingTracking
+        if (want && !headingRegistered) {
+            headingRegistered = sensorManager.registerListener(listener, sensor, HEADING_SAMPLING_PERIOD_US)
+        } else if (!want && headingRegistered) {
+            sensorManager.unregisterListener(listener, sensor)
+            headingRegistered = false
+        }
     }
 
     private fun register(sensor: Sensor?): Boolean =
         sensor != null && sensorManager.registerListener(listener, sensor, SAMPLING_PERIOD_US)
 
     fun stop() {
+        started = false
+        headingRegistered = false
         sensorManager.unregisterListener(listener)
         hasRotation = false
         hasGravity = false
@@ -323,6 +451,7 @@ class MotionEstimator(context: Context, private val onMotion: (MotionVector) -> 
         motion.yawRateRps = 0f
         motion.pitchRateRps = 0f
         motion.forwardSpeed = 0f
+        motion.rightSpeed = 0f
         onMotion(motion)
     }
 
@@ -332,6 +461,9 @@ class MotionEstimator(context: Context, private val onMotion: (MotionVector) -> 
         // panels (SENSOR_DELAY_GAME is 50 Hz), and well below the 200 Hz limit that needs the
         // HIGH_SAMPLING_RATE_SENSORS permission.
         private const val SAMPLING_PERIOD_US = 10_000
+        // ~15 Hz: low-power compass sampling solely for the slowly-drifting world-frame yaw offset.
+        private const val HEADING_SAMPLING_PERIOD_US = 66_667
+        private const val MAX_HEADING_ACCURACY_RAD = 1.0f
         private const val HALF_TURN = 3.1415927f
         private const val ACCEL_TIME_CONSTANT_SEC = 0.08f
         private const val GYRO_TIME_CONSTANT_SEC = 0.03f

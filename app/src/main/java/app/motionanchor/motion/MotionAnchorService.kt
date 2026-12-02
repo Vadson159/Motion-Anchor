@@ -22,6 +22,7 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.PixelFormat
+import android.hardware.GeomagneticField
 import android.hardware.input.InputManager
 import android.location.Location
 import android.location.LocationListener
@@ -75,13 +76,19 @@ class MotionAnchorService : Service() {
     private val settingsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == AnchorSettings.FULL_SCREEN) syncOverlay()
         if (key == AnchorSettings.FRAME_RATE) updateRefreshRate()
-        if (key == AnchorSettings.FORWARD_MOTION) syncSpeedTracking()
+        if (key == AnchorSettings.FORWARD_MOTION) {
+            motionEstimator.setHeadingTracking(settings.appearance.forwardMotion)
+            syncSpeedTracking()
+        }
         updateAppearance()
         if (key == AnchorSettings.LANGUAGE && active) refreshNotification()
     }
 
-    private var lastFix: Location? = null
-    private var lastGpsSpeedAt = 0L
+    private val speedTracker = LocationSpeedTracker<Location>(
+        distanceMeters = { from, to -> from.distanceTo(to) },
+        bearingDegreesBetween = { from, to -> from.bearingTo(to) },
+    )
+    private var lastDeclinationAtMs = Long.MIN_VALUE
     // A manual session whose foreground service may use location follows GPS speed while the
     // overlay is drawn, so the markers flow with the vehicle instead of fading after a while.
     private var manualSpeed = false
@@ -90,16 +97,48 @@ class MotionAnchorService : Service() {
     private val locationListener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
             val now = SystemClock.elapsedRealtime()
-            val gps = location.provider == LocationManager.GPS_PROVIDER
-            // Doppler speed from GPS is the reliable source; coarser fixes only fill its gaps.
-            if (!gps && now - lastGpsSpeedAt < GPS_PRIORITY_MS) return
-            var speed = measuredSpeed(location)
-            if (speed != null && gps) lastGpsSpeedAt = now
-            if (speed == null) speed = derivedSpeed(location)
-            lastFix = Location(location)
-            motionEstimator.onLocationSpeed(speed)
+            val fixTimeSec = if (Build.VERSION.SDK_INT >= 17) {
+                location.elapsedRealtimeNanos / 1e9
+            } else {
+                location.time / 1e3
+            }
+            if ((location.latitude != 0.0 || location.longitude != 0.0) &&
+                (lastDeclinationAtMs == Long.MIN_VALUE || now - lastDeclinationAtMs >= DECLINATION_REFRESH_MS)
+            ) {
+                val declinationDeg = GeomagneticField(
+                    location.latitude.toFloat(),
+                    location.longitude.toFloat(),
+                    location.altitude.toFloat(),
+                    System.currentTimeMillis(),
+                ).declination
+                motionEstimator.onMagneticDeclination(Math.toRadians(declinationDeg.toDouble()).toFloat())
+                lastDeclinationAtMs = now
+            }
+            val result = speedTracker.onFix(
+                nowMs = now,
+                isGps = location.provider == LocationManager.GPS_PROVIDER,
+                position = Location(location),
+                fixTimeSec = fixTimeSec,
+                speed = if (location.hasSpeed()) location.speed else null,
+                speedAccuracy = if (Build.VERSION.SDK_INT >= 26 && location.hasSpeedAccuracy()) {
+                    location.speedAccuracyMetersPerSecond
+                } else {
+                    null
+                },
+                accuracyMeters = if (location.hasAccuracy()) location.accuracy else null,
+                bearing = if (location.hasBearing()) location.bearing else null,
+                bearingAccuracy = if (Build.VERSION.SDK_INT >= 26 && location.hasBearingAccuracy()) {
+                    location.bearingAccuracyDegrees
+                } else {
+                    null
+                },
+            ) ?: return
+            motionEstimator.onLocationMotion(
+                metersPerSecond = result.speed,
+                bearingRadians = result.bearingDegrees?.let { Math.toRadians(it.toDouble()).toFloat() },
+            )
             val travel = detector ?: return
-            showWhenMoving(travel.update(now, speed))
+            showWhenMoving(travel.update(now, result.speed))
         }
         override fun onProviderDisabled(provider: String) {
             if (provider != LocationManager.GPS_PROVIDER || detector == null) return
@@ -120,10 +159,15 @@ class MotionAnchorService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private val refreshSpeedCallback: () -> Unit = { syncSpeedTracking() }
+
     override fun onCreate() {
         super.onCreate()
+        speedTrackingRefresher = refreshSpeedCallback
         settings = AnchorSettings(this)
-        motionEstimator = MotionEstimator(this) { overlayView?.setMotion(it) }
+        motionEstimator = MotionEstimator(this) { overlayView?.setMotion(it) }.apply {
+            setHeadingTracking(settings.appearance.forwardMotion)
+        }
         locationManager = getSystemService(LOCATION_SERVICE) as LocationManager
         configuration = Configuration(resources.configuration)
         settings.preferences.registerOnSharedPreferenceChangeListener(settingsListener)
@@ -158,8 +202,8 @@ class MotionAnchorService : Service() {
             active = true
             if (automatic) {
                 detector = TravelDetector()
-                locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1_000L, 0f, locationListener)
-                requestBackupLocation()
+                locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, GPS_INTERVAL_MS, 0f, locationListener)
+                requestBackupLocation(BACKUP_TRIP_INTERVAL_MS)
                 handler.post(expireTravel)
             } else {
                 wantsOverlay = true
@@ -182,19 +226,23 @@ class MotionAnchorService : Service() {
     }
 
     /**
-     * Inside buses, trains, and pockets GPS may not get a fix at all. Wi-Fi and cell positions
-     * are coarse but still show a trip by how far they move.
+     * Inside buses, trains, and pockets GPS may not get a fix at all. Fused, Wi-Fi, and cell
+     * positions are coarser but still show a trip and keep forward speed alive across GPS gaps.
      */
-    private fun requestBackupLocation() {
+    @SuppressLint("MissingPermission")
+    private fun requestBackupLocation(intervalMs: Long): Boolean {
         val provider = when {
-            hasProvider(LocationManager.NETWORK_PROVIDER) -> LocationManager.NETWORK_PROVIDER
             Build.VERSION.SDK_INT >= 31 && hasProvider(LocationManager.FUSED_PROVIDER) -> LocationManager.FUSED_PROVIDER
-            else -> return
+            hasProvider(LocationManager.NETWORK_PROVIDER) -> LocationManager.NETWORK_PROVIDER
+            else -> return false
         }
-        try {
-            locationManager.requestLocationUpdates(provider, 3_000L, 0f, locationListener)
+        return try {
+            locationManager.requestLocationUpdates(provider, intervalMs, 0f, locationListener)
+            true
         } catch (_: SecurityException) {
+            false
         } catch (_: IllegalArgumentException) {
+            false
         }
     }
 
@@ -202,35 +250,6 @@ class MotionAnchorService : Service() {
         locationManager.getProvider(name) != null && locationManager.isProviderEnabled(name)
     } catch (_: RuntimeException) {
         false
-    }
-
-    /** The speed the receiver measured, when it is trustworthy. */
-    private fun measuredSpeed(location: Location): Float? {
-        if (!location.hasSpeed()) return null
-        if (Build.VERSION.SDK_INT >= 26 && location.hasSpeedAccuracy()) {
-            return location.speed.takeIf { location.speedAccuracyMetersPerSecond <= 3f }
-        }
-        return location.speed.takeIf { !location.hasAccuracy() || location.accuracy <= 100f }
-    }
-
-    /**
-     * Speed from the distance to the previous fix. Only counts when the fixes are further apart
-     * than both their error radii together, so a position jumping around a parked phone does
-     * not look like a trip. Returns null when the fixes cannot tell motion from noise.
-     */
-    private fun derivedSpeed(location: Location): Float? {
-        val previous = lastFix ?: return null
-        val seconds = if (Build.VERSION.SDK_INT >= 17) {
-            (location.elapsedRealtimeNanos - previous.elapsedRealtimeNanos) / 1e9f
-        } else {
-            (location.time - previous.time) / 1e3f
-        }
-        if (seconds < 2f || seconds > 60f) return null
-        val errors = (if (location.hasAccuracy()) location.accuracy else 100f) +
-            (if (previous.hasAccuracy()) previous.accuracy else 100f)
-        if (errors > 300f) return null
-        val distance = previous.distanceTo(location)
-        return if (distance > errors) distance / seconds else null
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -291,8 +310,6 @@ class MotionAnchorService : Service() {
             if (followingSpeed) {
                 stopLocationUpdates()
                 followingSpeed = false
-                lastFix = null
-                lastGpsSpeedAt = 0L
             }
             return
         }
@@ -315,12 +332,15 @@ class MotionAnchorService : Service() {
     @SuppressLint("MissingPermission")
     private fun followSpeed() {
         if (followingSpeed || !hasPreciseLocation(this)) return
+        var started = false
         try {
-            locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1_000L, 0f, locationListener)
-            followingSpeed = true
+            locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, GPS_INTERVAL_MS, 0f, locationListener)
+            started = true
         } catch (_: SecurityException) {
         } catch (_: IllegalArgumentException) {
         }
+        if (requestBackupLocation(BACKUP_SPEED_INTERVAL_MS)) started = true
+        followingSpeed = started
     }
 
     private fun attachOverlay(host: Context, type: Int): Boolean {
@@ -409,12 +429,11 @@ class MotionAnchorService : Service() {
         if (followingSpeed) {
             stopLocationUpdates()
             followingSpeed = false
-            lastFix = null
-            lastGpsSpeedAt = 0L
         }
     }
 
     override fun onDestroy() {
+        if (speedTrackingRefresher === refreshSpeedCallback) speedTrackingRefresher = null
         active = false
         tripMode = false
         setState(SessionState.Off)
@@ -436,6 +455,7 @@ class MotionAnchorService : Service() {
     // Android already dropped them and removeUpdates has nothing to do.
     @SuppressLint("MissingPermission")
     private fun stopLocationUpdates() {
+        speedTracker.reset()
         try {
             locationManager.removeUpdates(locationListener)
         } catch (_: RuntimeException) {
@@ -520,7 +540,13 @@ class MotionAnchorService : Service() {
         private const val NOTIFICATION_ID = 1001
         private const val RESUME_NOTIFICATION_ID = 1002
         internal const val EXTRA_AUTOMATIC = "app.motionanchor.AUTOMATIC"
-        private const val GPS_PRIORITY_MS = 10_000L
+        // 500 ms avoids dropping 1 Hz fixes whose timestamps jitter slightly under 1000 ms.
+        private const val GPS_INTERVAL_MS = 500L
+        private const val BACKUP_SPEED_INTERVAL_MS = 2_000L
+        private const val BACKUP_TRIP_INTERVAL_MS = 3_000L
+        private const val DECLINATION_REFRESH_MS = 600_000L
+
+        private var speedTrackingRefresher: (() -> Unit)? = null
 
         var state: SessionState = SessionState.Off
             private set
@@ -528,6 +554,11 @@ class MotionAnchorService : Service() {
         var tripMode = false
             private set
         val listeners = mutableSetOf<() -> Unit>()
+
+        /** Re-evaluates GPS speed tracking for a running manual session (e.g. after location permission is granted). */
+        fun refreshSpeedTracking() {
+            speedTrackingRefresher?.invoke()
+        }
 
         /**
          * The connected accessibility service, or null. The standard flavor does not declare the

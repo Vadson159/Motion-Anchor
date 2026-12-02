@@ -91,5 +91,7 @@
     <string name="frame_rate_custom_hint">Enter a value from 1 to %1$d fps. This display shows at most %2$d fps; higher values work like the maximum.</string>
     <string name="frame_rate_invalid">Enter a number from 1 to %1$d.</string>
     <string name="forward_motion_label">Forward and backward motion</string>
-    <string name="forward_motion_hint">Scroll markers down while driving forward and up while reversing.</string>
+    <string name="forward_motion_hint">Scroll markers with vehicle travel using GPS and phone orientation (forward, backward, or sideways).</string>
+    <string name="forward_sensitivity_label">Forward/backward sensitivity</string>
+    <string name="forward_location_action">Allow precise location</string>
 </resources>

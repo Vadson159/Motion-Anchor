@@ -91,5 +91,7 @@
     <string name="frame_rate_custom_hint">Wpisz od 1 do %1$d klatek na sekundę. Ten ekran pokazuje najwyżej %2$d; wyższe wartości działają jak maksimum.</string>
     <string name="frame_rate_invalid">Wpisz liczbę od 1 do %1$d.</string>
     <string name="forward_motion_label">Ruch do przodu i do tyłu</string>
-    <string name="forward_motion_hint">Znaczniki przesuwają się w dół podczas jazdy do przodu i w górę przy cofaniu.</string>
+    <string name="forward_motion_hint">Znaczniki przesuwają się zgodnie z kierunkiem jazdy GPS i tym, jak siedzisz oraz trzymasz telefon (przodem, tyłem lub bokiem).</string>
+    <string name="forward_sensitivity_label">Czułość ruchu przód/tył</string>
+    <string name="forward_location_action">Zezwól na dokładną lokalizację</string>
 </resources>

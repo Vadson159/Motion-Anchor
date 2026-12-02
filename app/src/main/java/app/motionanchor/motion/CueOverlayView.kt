@@ -69,6 +69,7 @@ class CueOverlayView @JvmOverloads constructor(context: Context, private val pre
     private var yawRateRps = 0f
     private var pitchRateRps = 0f
     private var forwardSpeed = 0f
+    private var rightSpeed = 0f
 
     private val pixelDensity = context.resources.displayMetrics.density
 
@@ -138,6 +139,7 @@ class CueOverlayView @JvmOverloads constructor(context: Context, private val pre
         yawRateRps = m.yawRateRps
         pitchRateRps = m.pitchRateRps
         forwardSpeed = m.forwardSpeed
+        rightSpeed = m.rightSpeed
         if (!looping && (pendingShift() >= MIN_SHIFT_PX || !isAtRest())) startLoop()
     }
 
@@ -340,20 +342,39 @@ class CueOverlayView @JvmOverloads constructor(context: Context, private val pre
         val damping = exp(-DAMP * dt)
 
         val driveLx = motionX * cosR - motionY * sinR
-        gridVx += (-driveLx * DRIVE_GAIN) * sensitivity * dt
-        gridVx *= damping
-        gridOx += gridVx * dt
+        val driveLy = motionX * sinR + motionY * cosR
 
         if (appearance.forwardMotion) {
-            // Forward travel moves the markers down the screen, reversing moves them up.
-            // Lengthwise acceleration is omitted here so braking while still moving forward
-            // does not push the markers backward.
-            gridVy = 0f
-            gridOy -= travelFlow() * dt
-        } else {
-            val driveLy = motionX * sinR + motionY * cosR
-            gridVy += (-driveLy * DRIVE_GAIN) * sensitivity * dt
+            // Travel flow carries motion along the vehicle's current horizontal direction relative
+            // to the screen (down when facing forward, up when facing backward/reversing, sideways
+            // when sitting sideways). Only acceleration perpendicular to that direction nudges the
+            // grid directly so braking slows the flow smoothly instead of pushing markers backward.
+            val speed = sqrt(forwardSpeed * forwardSpeed + rightSpeed * rightSpeed)
+            val totalFlow = ForwardSpeedEstimator.travelFlow(speed, appearance.forwardSensitivity)
+            val dirX: Float
+            val dirY: Float
+            if (speed > TRAVEL_DIR_EPS) {
+                dirX = rightSpeed / speed
+                dirY = forwardSpeed / speed
+            } else {
+                dirX = 0f
+                dirY = 1f
+            }
+            val along = driveLx * dirX + driveLy * dirY
+            val perpX = driveLx - along * dirX
+            val perpY = driveLy - along * dirY
+            gridVx += (-perpX * DRIVE_GAIN) * sensitivity * dt
+            gridVy += (-perpY * DRIVE_GAIN) * sensitivity * dt
+            gridVx *= damping
             gridVy *= damping
+            gridOx += (gridVx - totalFlow * dirX) * dt
+            gridOy += (gridVy - totalFlow * dirY) * dt
+        } else {
+            gridVx += (-driveLx * DRIVE_GAIN) * sensitivity * dt
+            gridVy += (-driveLy * DRIVE_GAIN) * sensitivity * dt
+            gridVx *= damping
+            gridVy *= damping
+            gridOx += gridVx * dt
             gridOy += gridVy * dt
         }
 
@@ -369,17 +390,12 @@ class CueOverlayView @JvmOverloads constructor(context: Context, private val pre
         else if (gridOy < -GRID_EXTENT) gridOy += wrapSpan
     }
 
-    /**
-     * Scroll speed of the field in iso units per second for the current travel speed: grows
-     * with speed and levels off toward [FLOW_MAX] so highway speeds stay readable.
-     */
-    private fun travelFlow(): Float {
-        val speed = abs(forwardSpeed)
-        if (speed < FLOW_DEADBAND) return 0f
-        val moving = speed - FLOW_DEADBAND
-        val flow = FLOW_MAX * moving / (moving + FLOW_HALF_SPEED) * appearance.sensitivity / 100f
-        return if (forwardSpeed > 0f) flow else -flow
-    }
+    /** Scroll speed magnitude of the field in iso units per second for the current travel speed. */
+    private fun travelFlow(): Float =
+        ForwardSpeedEstimator.travelFlow(
+            sqrt(forwardSpeed * forwardSpeed + rightSpeed * rightSpeed),
+            appearance.forwardSensitivity,
+        )
 
     private fun updateSizeEnvelope(dt: Float) {
         val target = max(0f, motionOutOfPlane) * SIZE_OUT_OF_PLANE_GAIN * appearance.sensitivity / 100f
@@ -418,12 +434,7 @@ class CueOverlayView @JvmOverloads constructor(context: Context, private val pre
         private const val YAW_GAIN = 1.5f
         private const val PITCH_GAIN = 1.5f
         private const val DOT_SIZE_PX = 8f
-
-        // Travel flow: iso units per second approached at high speed, the speed (m/s) at which
-        // half of it is reached, and the speed below which the field stands still.
-        private const val FLOW_MAX = 1.6f
-        private const val FLOW_HALF_SPEED = 10f
-        private const val FLOW_DEADBAND = 0.4f
+        private const val TRAVEL_DIR_EPS = 1e-3f
 
         private const val SIZE_OUT_OF_PLANE_GAIN = 1.2f
         private const val SIZE_RELEASE_SEC = 0.9f

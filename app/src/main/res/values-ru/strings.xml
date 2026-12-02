@@ -91,5 +91,7 @@
     <string name="frame_rate_custom_hint">Введите от 1 до %1$d кадров в секунду. Этот экран показывает не больше %2$d; бо́льшие значения работают как максимум.</string>
     <string name="frame_rate_invalid">Введите число от 1 до %1$d.</string>
     <string name="forward_motion_label">Движение вперёд и назад</string>
-    <string name="forward_motion_hint">Маркеры движутся вниз при езде вперёд и вверх при движении задним ходом.</string>
+    <string name="forward_motion_hint">Маркеры движутся по направлению поездки GPS с учётом того, как вы сидите и держите телефон (вперёд, назад или боком).</string>
+    <string name="forward_sensitivity_label">Чувствительность вперёд и назад</string>
+    <string name="forward_location_action">Разрешить точное местоположение</string>
 </resources>

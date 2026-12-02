@@ -69,6 +69,8 @@ class MainActivity : Activity() {
     private lateinit var swatch: GradientDrawable
     private lateinit var frameRate: Button
     private lateinit var forwardMotion: CheckBox
+    private lateinit var forwardSensitivity: Slider
+    private lateinit var forwardLocationPermission: Button
     private lateinit var chooseImage: Button
     private lateinit var removeImage: Button
     private lateinit var density: Slider
@@ -81,6 +83,7 @@ class MainActivity : Activity() {
     private var pendingBackground = false
     private var backgroundSettingsOpened = false
     private var backgroundRequestedAt = 0L
+    private var explainForwardLocation = false
     private var accessibilitySettings: Button? = null
     private var importing = false
 
@@ -160,6 +163,9 @@ class MainActivity : Activity() {
             // time", or Android stopped it); opening the app brings it back.
             MotionAnchorService.start(this, automatic = true)
         }
+        if (settings.appearance.forwardMotion && MotionAnchorService.hasPreciseLocation(this)) {
+            MotionAnchorService.refreshSpeedTracking()
+        }
         refreshSession()
     }
 
@@ -236,9 +242,18 @@ class MainActivity : Activity() {
         forwardMotion = checkbox(R.string.forward_motion_label) { checked ->
             if (settings.appearance.forwardMotion != checked) {
                 settings.preferences.edit().putBoolean(AnchorSettings.FORWARD_MOTION, checked).apply()
+                if (checked && !MotionAnchorService.hasPreciseLocation(this)) {
+                    requestForwardLocation(explainIfBlocked = false)
+                }
             }
         }.also { card.addView(it, gap(8)) }
         card.addView(label(getString(R.string.forward_motion_hint), 14f, palette.secondary), gap(2))
+        forwardSensitivity = addSlider(
+            card, R.string.forward_sensitivity_label, AnchorSettings.FORWARD_SENSITIVITY, 30, 300,
+        ) { it.forwardSensitivity }
+        forwardLocationPermission = action(getString(R.string.forward_location_action)) {
+            requestForwardLocation(explainIfBlocked = true)
+        }.also { card.addView(it, gap(7)) }
         frameRate = option(card, R.string.frame_rate_label) { chooseFrameRate() }
         card.addView(label(getString(R.string.image_hint), 14f, palette.secondary), gap(12))
         chooseImage = action(getString(R.string.image_choose)) { pickImage() }
@@ -349,6 +364,13 @@ class MainActivity : Activity() {
         } else {
             View.GONE
         }
+        refreshForwardLocationVisibility()
+    }
+
+    private fun refreshForwardLocationVisibility(appearance: CueAppearance = settings.appearance) {
+        val needsLocation = appearance.forwardMotion && appearance.style != CueStyle.Horizon &&
+            !MotionAnchorService.hasPreciseLocation(this)
+        forwardLocationPermission.visibility = if (needsLocation) View.VISIBLE else View.GONE
     }
 
     private fun refreshAppearance() {
@@ -376,6 +398,9 @@ class MainActivity : Activity() {
         swatch.setColor(appearance.color)
         density.container.visibility = if (appearance.style == CueStyle.Horizon) View.GONE else View.VISIBLE
         forwardMotion.isChecked = appearance.forwardMotion
+        val showForwardControls = appearance.forwardMotion && appearance.style != CueStyle.Horizon
+        forwardSensitivity.container.visibility = if (showForwardControls) View.VISIBLE else View.GONE
+        refreshForwardLocationVisibility(appearance)
         frameRate.text = frameRateName(appearance.frameRate)
         sliders.forEach { it.render(appearance) }
         chooseImage.setText(when {
@@ -416,6 +441,23 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun requestForwardLocation(explainIfBlocked: Boolean) {
+        if (MotionAnchorService.hasPreciseLocation(this)) {
+            MotionAnchorService.refreshSpeedTracking()
+            refreshForwardLocationVisibility()
+            return
+        }
+        if (Build.VERSION.SDK_INT >= 23) {
+            explainForwardLocation = explainIfBlocked
+            requestPermissions(
+                arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
+                REQUEST_FORWARD_LOCATION,
+            )
+        } else {
+            displayMessage(R.string.trip_location_required)
+        }
+    }
+
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQUEST_LOCATION && permissions.isNotEmpty()) {
@@ -433,6 +475,14 @@ class MainActivity : Activity() {
                     displayMessage(R.string.trip_location_required)
                 }
             }
+        }
+        if (requestCode == REQUEST_FORWARD_LOCATION && permissions.isNotEmpty()) {
+            when {
+                MotionAnchorService.hasPreciseLocation(this) -> MotionAnchorService.refreshSpeedTracking()
+                explainForwardLocation && Build.VERSION.SDK_INT >= 23 &&
+                    !shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_FINE_LOCATION) -> explainLocation()
+            }
+            explainForwardLocation = false
         }
         if (requestCode == REQUEST_BACKGROUND_LOCATION && permissions.isNotEmpty()) {
             when {
@@ -870,5 +920,6 @@ class MainActivity : Activity() {
         private const val REQUEST_LOCATION = 2
         private const val REQUEST_NOTIFICATIONS = 3
         private const val REQUEST_BACKGROUND_LOCATION = 4
+        private const val REQUEST_FORWARD_LOCATION = 5
     }
 }
