@@ -15,6 +15,7 @@ import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
@@ -63,6 +64,7 @@ class MainActivity : Activity() {
     private lateinit var previewBackground: GradientDrawable
     private lateinit var previewTitle: TextView
     private lateinit var preview: CueOverlayView
+    private var previewImage: Bitmap? = null
     private lateinit var style: Button
     private lateinit var placement: Button
     private lateinit var color: Button
@@ -90,7 +92,16 @@ class MainActivity : Activity() {
     private val sessionListener: () -> Unit = { refreshSession() }
     // Sliders write on every step, so only redo the part that depends on the changed key.
     private val preferencesListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == AnchorSettings.FULL_SCREEN || key == AnchorSettings.BACKGROUND_TRIP) refreshSession() else refreshAppearance()
+        val slider = sliders.firstOrNull { it.key == key }
+        when {
+            slider != null -> {
+                val appearance = settings.appearance
+                preview.setAppearance(appearance, previewImage)
+                slider.render(appearance)
+            }
+            key == AnchorSettings.FULL_SCREEN || key == AnchorSettings.BACKGROUND_TRIP -> refreshSession()
+            else -> refreshAppearance()
+        }
     }
 
     override fun attachBaseContext(newBase: Context) {
@@ -139,8 +150,7 @@ class MainActivity : Activity() {
         addAppearance()
         addTripAndSystem()
         addInterfaceSettings()
-        refreshAppearance()
-        refreshSession()
+        // onStart and onResume fill in the current values before the first frame.
     }
 
     override fun onStart() {
@@ -368,8 +378,7 @@ class MainActivity : Activity() {
     }
 
     private fun refreshForwardLocationVisibility(appearance: CueAppearance = settings.appearance) {
-        val needsLocation = appearance.forwardMotion && appearance.style != CueStyle.Horizon &&
-            !MotionAnchorService.hasPreciseLocation(this)
+        val needsLocation = appearance.followsTravel && !MotionAnchorService.hasPreciseLocation(this)
         forwardLocationPermission.visibility = if (needsLocation) View.VISIBLE else View.GONE
     }
 
@@ -377,7 +386,8 @@ class MainActivity : Activity() {
         val appearance = settings.appearance
         val hasImage = MarkerImage.exists(this)
         // Decode the image only while it is the selected marker.
-        preview.setAppearance(appearance, if (hasImage && appearance.style == CueStyle.Image) MarkerImage.load(this) else null)
+        previewImage = if (hasImage && appearance.style == CueStyle.Image) MarkerImage.load(this) else null
+        preview.setAppearance(appearance, previewImage)
         val rgb = appearance.color
         val brightness = (299 * Color.red(rgb) + 587 * Color.green(rgb) + 114 * Color.blue(rgb)) / 1000
         val contrastThreshold = if (palette.isDark) 75 else 115
@@ -398,8 +408,7 @@ class MainActivity : Activity() {
         swatch.setColor(appearance.color)
         density.container.visibility = if (appearance.style == CueStyle.Horizon) View.GONE else View.VISIBLE
         forwardMotion.isChecked = appearance.forwardMotion
-        val showForwardControls = appearance.forwardMotion && appearance.style != CueStyle.Horizon
-        forwardSensitivity.container.visibility = if (showForwardControls) View.VISIBLE else View.GONE
+        forwardSensitivity.container.visibility = if (appearance.followsTravel) View.VISIBLE else View.GONE
         refreshForwardLocationVisibility(appearance)
         frameRate.text = frameRateName(appearance.frameRate)
         sliders.forEach { it.render(appearance) }
@@ -828,7 +837,7 @@ class MainActivity : Activity() {
     }
 
     private inner class Slider(
-        private val title: Int, key: String, private val minimum: Int, maximum: Int,
+        private val title: Int, val key: String, private val minimum: Int, maximum: Int,
         private val value: (CueAppearance) -> Int,
     ) {
         val container = stack()

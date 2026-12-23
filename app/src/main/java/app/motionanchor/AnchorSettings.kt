@@ -41,7 +41,10 @@ data class CueAppearance(
     val forwardSensitivity: Int = 100,
     /** Highest frame rate of the overlay; 0 follows the fastest refresh rate of the display. */
     val frameRate: Int = 0,
-)
+) {
+    /** True when the markers use travel speed. The horizon line shows only tilt and acceleration. */
+    val followsTravel: Boolean get() = forwardMotion && style != CueStyle.Horizon
+}
 
 class AnchorSettings(context: Context) {
     val preferences = context.getSharedPreferences("motion_anchor", Context.MODE_PRIVATE)

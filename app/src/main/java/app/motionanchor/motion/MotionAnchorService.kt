@@ -65,10 +65,12 @@ class MotionAnchorService : Service() {
     private lateinit var configuration: Configuration
 
     // Nobody sees the overlay while the screen is off, so its window, sensors, and frame loop
-    // are released until the screen comes back. Trip detection keeps running meanwhile.
+    // are released until the screen comes back. A running trip is still followed at a low rate.
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             screenOn = intent.action != Intent.ACTION_SCREEN_OFF
+            // First, so that a trip that ended in the dark does not flash its markers.
+            updateTrip()
             syncOverlay()
         }
     }
@@ -76,8 +78,8 @@ class MotionAnchorService : Service() {
     private val settingsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == AnchorSettings.FULL_SCREEN) syncOverlay()
         if (key == AnchorSettings.FRAME_RATE) updateRefreshRate()
-        if (key == AnchorSettings.FORWARD_MOTION) {
-            motionEstimator.setHeadingTracking(settings.appearance.forwardMotion)
+        if (key == AnchorSettings.FORWARD_MOTION || key == AnchorSettings.STYLE) {
+            syncMotionInputs()
             syncSpeedTracking()
         }
         updateAppearance()
@@ -94,7 +96,22 @@ class MotionAnchorService : Service() {
     private var manualSpeed = false
     private var followingSpeed = false
 
-    private val locationListener = object : LocationListener {
+    // Coarser positions are ignored next to fresh GPS speed, so they run only while it is missing.
+    private var backupIntervalMs = 0L
+    private var backupRunning = false
+    private val gpsSpeedStreak = Streak(GPS_SILENCE_MS, GPS_STEADY_MS)
+    private val resumeBackup = Runnable { startBackupLocation() }
+
+    // Trip detection only: when to look for a trip and which updates that takes.
+    private val tripSearch = TripSearch()
+    private var movementTrigger: MovementTrigger? = null
+    private var tripLocation = TripLocation.Off
+    private val tripTick = Runnable { updateTrip() }
+
+    private val gpsListener = FixListener()
+    private val backupListener = FixListener()
+
+    private inner class FixListener : LocationListener {
         override fun onLocationChanged(location: Location) {
             val now = SystemClock.elapsedRealtime()
             val fixTimeSec = if (Build.VERSION.SDK_INT >= 17) {
@@ -133,11 +150,14 @@ class MotionAnchorService : Service() {
                     null
                 },
             ) ?: return
+            if (speedTracker.lastGpsSpeedAtMs == now) onGpsSpeed(now)
             motionEstimator.onLocationMotion(
                 metersPerSecond = result.speed,
                 bearingRadians = result.bearingDegrees?.let { Math.toRadians(it.toDouble()).toFloat() },
             )
             val travel = detector ?: return
+            // A slow start in traffic stays below the trip speed; keep looking meanwhile.
+            if (!wantsOverlay && (result.speed ?: 0f) >= TravelDetector.KEEP_SPEED) tripSearch.onMovement(now, screenOn)
             showWhenMoving(travel.update(now, result.speed))
         }
         override fun onProviderDisabled(provider: String) {
@@ -145,16 +165,11 @@ class MotionAnchorService : Service() {
             detector = TravelDetector()
             showWhenMoving(false)
         }
-        override fun onProviderEnabled(provider: String) = Unit
-        override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) = Unit
-    }
-
-    private val expireTravel = object : Runnable {
-        override fun run() {
-            val travel = detector ?: return
-            showWhenMoving(travel.isMoving(SystemClock.elapsedRealtime()))
-            handler.postDelayed(this, 5_000L)
+        override fun onProviderEnabled(provider: String) {
+            // The backup cannot start while location is switched off, so try again now.
+            if (provider == LocationManager.GPS_PROVIDER) scheduleBackupLocation()
         }
+        override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) = Unit
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -165,9 +180,8 @@ class MotionAnchorService : Service() {
         super.onCreate()
         speedTrackingRefresher = refreshSpeedCallback
         settings = AnchorSettings(this)
-        motionEstimator = MotionEstimator(this) { overlayView?.setMotion(it) }.apply {
-            setHeadingTracking(settings.appearance.forwardMotion)
-        }
+        motionEstimator = MotionEstimator(this) { overlayView?.setMotion(it) }
+        syncMotionInputs()
         locationManager = getSystemService(LOCATION_SERVICE) as LocationManager
         configuration = Configuration(resources.configuration)
         settings.preferences.registerOnSharedPreferenceChangeListener(settingsListener)
@@ -202,9 +216,8 @@ class MotionAnchorService : Service() {
             active = true
             if (automatic) {
                 detector = TravelDetector()
-                locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, GPS_INTERVAL_MS, 0f, locationListener)
-                requestBackupLocation(BACKUP_TRIP_INTERVAL_MS)
-                handler.post(expireTravel)
+                if (Build.VERSION.SDK_INT >= 18) movementTrigger = MovementTrigger(this) { onMovement() }
+                syncTripLocation()
             } else {
                 wantsOverlay = true
                 syncOverlay()
@@ -230,20 +243,39 @@ class MotionAnchorService : Service() {
      * positions are coarser but still show a trip and keep forward speed alive across GPS gaps.
      */
     @SuppressLint("MissingPermission")
-    private fun requestBackupLocation(intervalMs: Long): Boolean {
+    private fun startBackupLocation(): Boolean {
+        if (backupRunning) return true
+        if (backupIntervalMs == 0L) return false
         val provider = when {
             Build.VERSION.SDK_INT >= 31 && hasProvider(LocationManager.FUSED_PROVIDER) -> LocationManager.FUSED_PROVIDER
             hasProvider(LocationManager.NETWORK_PROVIDER) -> LocationManager.NETWORK_PROVIDER
             else -> return false
         }
         return try {
-            locationManager.requestLocationUpdates(provider, intervalMs, 0f, locationListener)
+            locationManager.requestLocationUpdates(provider, backupIntervalMs, 0f, backupListener)
+            backupRunning = true
             true
         } catch (_: SecurityException) {
             false
         } catch (_: IllegalArgumentException) {
             false
         }
+    }
+
+    /** Drops the backup once GPS speed is steady and brings it back when GPS falls silent. */
+    private fun onGpsSpeed(nowMs: Long) {
+        if (backupIntervalMs == 0L) return
+        if (gpsSpeedStreak.extend(nowMs) && backupRunning) {
+            removeLocationUpdates(backupListener)
+            backupRunning = false
+        }
+        scheduleBackupLocation()
+    }
+
+    /** Starts the backup unless GPS speed arrives first and pushes the deadline back. */
+    private fun scheduleBackupLocation() {
+        handler.removeCallbacks(resumeBackup)
+        handler.postDelayed(resumeBackup, GPS_SILENCE_MS)
     }
 
     private fun hasProvider(name: String): Boolean = try {
@@ -263,9 +295,84 @@ class MotionAnchorService : Service() {
     private fun showWhenMoving(moving: Boolean) {
         if (moving == wantsOverlay) return
         wantsOverlay = moving
+        // The trip may only have lost its signal, so look for it again.
+        if (!moving) tripSearch.onMovement(SystemClock.elapsedRealtime(), screenOn)
         setState(if (moving) SessionState.Showing else SessionState.Waiting)
         syncOverlay()
+        syncTripLocation()
         notificationManager().notify(NOTIFICATION_ID, notification())
+    }
+
+    private fun onMovement() {
+        tripSearch.onMovement(SystemClock.elapsedRealtime(), screenOn)
+        syncTripLocation()
+    }
+
+    /** Ends a trip whose grace period is over and adjusts the location updates. */
+    private fun updateTrip() {
+        val travel = detector ?: return
+        showWhenMoving(travel.isMoving(SystemClock.elapsedRealtime()))
+        syncTripLocation()
+    }
+
+    /**
+     * Brings the location updates and the movement sensor in line with the trip and the screen,
+     * and schedules the next check. While the phone lies still in the dark nothing is scheduled:
+     * only the sensor or the screen continues from there.
+     */
+    private fun syncTripLocation() {
+        handler.removeCallbacks(tripTick)
+        if (!active || detector == null) return
+        val now = SystemClock.elapsedRealtime()
+        val moving = wantsOverlay
+        var searching = false
+        if (moving) {
+            movementTrigger?.disarm()
+            handler.postDelayed(tripTick, TRIP_CHECK_MS)
+        } else if (screenOn) {
+            searching = tripSearch.update(now)
+            if (movementTrigger?.arm() == true) {
+                handler.postDelayed(tripTick, tripSearch.delayToChange(now))
+            } else {
+                // Without the sensor nothing would tell when to look again, so keep looking.
+                searching = true
+            }
+        } else if (!tripSearch.movementPending) {
+            movementTrigger?.arm()
+        }
+        val lastGpsSpeed = speedTracker.lastGpsSpeedAtMs
+        setTripLocation(
+            TripLocation.choose(
+                moving = moving,
+                searching = searching,
+                screenOn = screenOn,
+                followsTravel = settings.appearance.followsTravel,
+                gpsFresh = lastGpsSpeed != Long.MIN_VALUE && now - lastGpsSpeed < TripLocation.GPS_FRESH_MS,
+            ),
+        )
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun setTripLocation(next: TripLocation) {
+        if (next == tripLocation) return
+        tripLocation = next
+        if (next == TripLocation.Off) {
+            stopLocationUpdates()
+            return
+        }
+        stopBackupLocation()
+        try {
+            // Replaces the previous request of the same listener.
+            locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, next.gpsMs, 0f, gpsListener)
+        } catch (_: SecurityException) {
+            report(R.string.session_failed)
+            stopSelf()
+            return
+        } catch (_: IllegalArgumentException) {
+            // No GPS hardware; coarser positions may still show a trip.
+        }
+        backupIntervalMs = next.backupMs
+        startBackupLocation()
     }
 
     private fun syncOverlay() {
@@ -300,13 +407,23 @@ class MotionAnchorService : Service() {
         }
     }
 
+    /** Runs only the sensors that the selected marker style and motion settings use. */
+    private fun syncMotionInputs() {
+        val appearance = settings.appearance
+        motionEstimator.setHeadingTracking(appearance.followsTravel)
+        motionEstimator.setTurnTracking(appearance.style != CueStyle.Horizon)
+    }
+
     /**
-     * Starts or stops manual GPS speed updates to match the forward/backward motion setting.
-     * Trip detection already receives location updates for the whole session.
+     * Matches the location updates to the forward/backward motion setting, which trip detection
+     * and manual sessions handle separately.
      */
     private fun syncSpeedTracking() {
-        if (detector != null) return
-        if (!active || !drawing || !settings.appearance.forwardMotion) {
+        if (detector != null) {
+            syncTripLocation()
+            return
+        }
+        if (!active || !drawing || !settings.appearance.followsTravel) {
             if (followingSpeed) {
                 stopLocationUpdates()
                 followingSpeed = false
@@ -326,20 +443,21 @@ class MotionAnchorService : Service() {
     }
 
     /**
-     * GPS updates for a manual session. Trip detection already receives them for the whole
-     * session; here they only run while the overlay is drawn, so a dark screen costs no GPS.
+     * GPS updates for a manual session. They only run while the overlay is drawn, so a dark
+     * screen costs no GPS.
      */
     @SuppressLint("MissingPermission")
     private fun followSpeed() {
         if (followingSpeed || !hasPreciseLocation(this)) return
         var started = false
         try {
-            locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, GPS_INTERVAL_MS, 0f, locationListener)
+            locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, GPS_INTERVAL_MS, 0f, gpsListener)
             started = true
         } catch (_: SecurityException) {
         } catch (_: IllegalArgumentException) {
         }
-        if (requestBackupLocation(BACKUP_SPEED_INTERVAL_MS)) started = true
+        backupIntervalMs = BACKUP_SPEED_INTERVAL_MS
+        if (startBackupLocation()) started = true
         followingSpeed = started
     }
 
@@ -347,6 +465,7 @@ class MotionAnchorService : Service() {
         val manager = host.getSystemService(WINDOW_SERVICE) as WindowManager
         val view = CueOverlayView(host).apply {
             importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            onInMotionChanged = { updateRefreshRate() }
         }
         val flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
@@ -372,9 +491,6 @@ class MotionAnchorService : Service() {
                 fitInsetsTypes = 0
                 fitInsetsSides = 0
             }
-            if (Build.VERSION.SDK_INT >= 21) {
-                preferredRefreshRate = FrameRates.target(this@MotionAnchorService, settings.appearance.frameRate).toFloat()
-            }
             if (type != WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY && Build.VERSION.SDK_INT >= 31) {
                 val input = getSystemService(Context.INPUT_SERVICE) as InputManager
                 alpha = (input.maximumObscuringOpacityForTouch - 0.01f).coerceIn(0.01f, 1f)
@@ -394,12 +510,17 @@ class MotionAnchorService : Service() {
         return true
     }
 
-    /** Asks the display for the frame rate chosen in the settings. */
+    /**
+     * Asks the display for the frame rate chosen in the settings while the markers move. The
+     * request holds for as long as it is set, even without new frames, so a resting field drops it.
+     */
     private fun updateRefreshRate() {
         if (Build.VERSION.SDK_INT < 21) return
         val view = overlayView ?: return
         val params = view.layoutParams as? WindowManager.LayoutParams ?: return
-        params.preferredRefreshRate = FrameRates.target(this, settings.appearance.frameRate).toFloat()
+        val rate = if (view.inMotion) FrameRates.target(this, settings.appearance.frameRate).toFloat() else 0f
+        if (params.preferredRefreshRate == rate) return
+        params.preferredRefreshRate = rate
         try {
             overlayManager?.updateViewLayout(view, params)
         } catch (_: RuntimeException) {
@@ -437,7 +558,8 @@ class MotionAnchorService : Service() {
         active = false
         tripMode = false
         setState(SessionState.Off)
-        handler.removeCallbacks(expireTravel)
+        handler.removeCallbacks(tripTick)
+        if (Build.VERSION.SDK_INT >= 18) movementTrigger?.disarm()
         if (detector != null) {
             stopLocationUpdates()
             detector = null
@@ -456,8 +578,22 @@ class MotionAnchorService : Service() {
     @SuppressLint("MissingPermission")
     private fun stopLocationUpdates() {
         speedTracker.reset()
+        removeLocationUpdates(gpsListener)
+        stopBackupLocation()
+    }
+
+    private fun stopBackupLocation() {
+        handler.removeCallbacks(resumeBackup)
+        gpsSpeedStreak.reset()
+        backupIntervalMs = 0L
+        backupRunning = false
+        removeLocationUpdates(backupListener)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun removeLocationUpdates(listener: LocationListener) {
         try {
-            locationManager.removeUpdates(locationListener)
+            locationManager.removeUpdates(listener)
         } catch (_: RuntimeException) {
         }
     }
@@ -471,7 +607,7 @@ class MotionAnchorService : Service() {
     private fun startForegroundForSession(automatic: Boolean): Boolean {
         ensureNotificationChannel()
         val content = notification()
-        val location = automatic || (settings.appearance.forwardMotion && hasPreciseLocation(this))
+        val location = automatic || (settings.appearance.followsTravel && hasPreciseLocation(this))
         if (Build.VERSION.SDK_INT < 29) {
             startForeground(NOTIFICATION_ID, content)
             return !automatic && location
@@ -540,10 +676,11 @@ class MotionAnchorService : Service() {
         private const val NOTIFICATION_ID = 1001
         private const val RESUME_NOTIFICATION_ID = 1002
         internal const val EXTRA_AUTOMATIC = "app.motionanchor.AUTOMATIC"
-        // 500 ms avoids dropping 1 Hz fixes whose timestamps jitter slightly under 1000 ms.
-        private const val GPS_INTERVAL_MS = 500L
         private const val BACKUP_SPEED_INTERVAL_MS = 2_000L
-        private const val BACKUP_TRIP_INTERVAL_MS = 3_000L
+        private const val TRIP_CHECK_MS = 5_000L
+        // Resumed a little before LocationSpeedTracker starts accepting coarser fixes again.
+        private const val GPS_SILENCE_MS = 3_000L
+        private const val GPS_STEADY_MS = 10_000L
         private const val DECLINATION_REFRESH_MS = 600_000L
 
         private var speedTrackingRefresher: (() -> Unit)? = null

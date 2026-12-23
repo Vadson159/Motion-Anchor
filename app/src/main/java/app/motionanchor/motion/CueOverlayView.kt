@@ -57,8 +57,8 @@ enum class CueMode { Uniform, Focus }
  * Every redraw makes the system recompose a full-screen layer, so the view only redraws when
  * the picture would move by at least [MIN_SHIFT_PX] and stops its frame loop entirely while the
  * field is at rest. While it moves it redraws at the frame rate chosen in the settings (by
- * default every vsync) and asks the panel for that refresh rate, so 90/120 Hz screens can show
- * the markers at their full frame rate.
+ * default every vsync) and reports [inMotion], so that its window asks the panel for that refresh
+ * rate and 90/120 Hz screens can show the markers at their full frame rate.
  */
 class CueOverlayView @JvmOverloads constructor(context: Context, private val preview: Boolean = false) : View(context) {
 
@@ -101,6 +101,24 @@ class CueOverlayView @JvmOverloads constructor(context: Context, private val pre
     private var lastFrameNs = 0L
     private val pacer = FramePacer()
     private var looping = false
+
+    /** True during steady motion and shortly after it, but not for single redraws of a resting field. */
+    var inMotion = false
+        private set
+    var onInMotionChanged: (() -> Unit)? = null
+    private val redraws = Streak(REDRAW_GAP_NS, STEADY_MOTION_NS)
+    private var steadyAtNs = 0L
+    private val endMotion = object : Runnable {
+        override fun run() {
+            val waitMs = MOTION_HOLD_MS - (System.nanoTime() - steadyAtNs) / 1_000_000L
+            if (waitMs > 0L) {
+                postDelayed(this, waitMs)
+            } else {
+                inMotion = false
+                onInMotionChanged?.invoke()
+            }
+        }
+    }
 
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
 
@@ -159,6 +177,8 @@ class CueOverlayView @JvmOverloads constructor(context: Context, private val pre
 
     override fun onDetachedFromWindow() {
         stopLoop()
+        removeCallbacks(endMotion)
+        inMotion = false
         super.onDetachedFromWindow()
     }
 
@@ -191,13 +211,24 @@ class CueOverlayView @JvmOverloads constructor(context: Context, private val pre
                 updateSizeEnvelope(dt)
             }
             val moved = pendingShift() >= MIN_SHIFT_PX
-            if (moved && pacer.shouldDraw(frameTimeNanos)) invalidate()
+            if (moved) {
+                if (redraws.extend(frameTimeNanos)) reportMotion(frameTimeNanos)
+                if (pacer.shouldDraw(frameTimeNanos)) invalidate()
+            }
             if (moved || !isAtRest()) {
                 Choreographer.getInstance().postFrameCallback(this)
             } else {
                 looping = false
             }
         }
+    }
+
+    private fun reportMotion(frameTimeNanos: Long) {
+        steadyAtNs = frameTimeNanos
+        if (inMotion) return
+        inMotion = true
+        postDelayed(endMotion, MOTION_HOLD_MS)
+        onInMotionChanged?.invoke()
     }
 
     /** Upper bound, in pixels, of how far any marker moved or grew since the last draw. */
@@ -254,6 +285,8 @@ class CueOverlayView @JvmOverloads constructor(context: Context, private val pre
 
         val focusMode = appearance.placement == CueMode.Focus
         val layout = particles
+        val right = width.toFloat()
+        val bottom = height.toFloat()
         var i = 0
         while (i < layout.size) {
             // Apply global grid offset and wrap into the toroidal iso square.
@@ -268,6 +301,10 @@ class CueOverlayView @JvmOverloads constructor(context: Context, private val pre
             // rigid rotation in pixels. Y flipped (pixel +y is down; iso +y is up).
             val px = centerX + sx * halfShortDim
             val py = centerY - sy * halfShortDim
+
+            // The grid is several times larger than the window; most markers are outside it.
+            val reach = radius * MARKER_REACH + 1f
+            if (px < -reach || px > right + reach || py < -reach || py > bottom + reach) continue
 
             if (focusMode) {
                 val dx = px - centerX
@@ -450,6 +487,15 @@ class CueOverlayView @JvmOverloads constructor(context: Context, private val pre
         private const val MIN_SHIFT_PX = 0.25f
         // Below this speed the field counts as stopped and the frame loop ends.
         private const val REST_SPEED_PX = 0.5f
+        // Largest marker half-extent in radii: images reach 2, stars 1.3, and rings 1.175.
+        private const val MARKER_REACH = 2f
+
+        // Redraws at most this far apart for this long are steady motion. Slower redraws look the
+        // same at the panel's idle rate.
+        private const val REDRAW_GAP_NS = 50_000_000L
+        private const val STEADY_MOTION_NS = 200_000_000L
+        // Bridges short pauses so the panel does not switch back and forth between rates.
+        private const val MOTION_HOLD_MS = 3_000L
 
         // Unit outlines (radius 1), precomputed so drawing needs no trigonometry per vertex.
         private val DIAMOND = outline(4, 1f)

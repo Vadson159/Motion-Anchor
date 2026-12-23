@@ -40,12 +40,13 @@ internal class TravelDetector {
         return false
     }
 
-    private companion object {
+    companion object {
         // 18 km/h: faster than running, slow enough for a city bus between stops.
-        const val START_SPEED = 5f
+        private const val START_SPEED = 5f
+        /** Too slow to start a trip, but enough to continue one. */
         const val KEEP_SPEED = 2.5f
-        const val CONFIRM_MS = 5_000L
-        const val MAX_GAP_MS = 20_000L
-        const val GRACE_MS = 120_000L
+        private const val CONFIRM_MS = 5_000L
+        private const val MAX_GAP_MS = 20_000L
+        private const val GRACE_MS = 120_000L
     }
 }

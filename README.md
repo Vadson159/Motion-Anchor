@@ -32,6 +32,7 @@ Motion Anchor draws customizable motion markers over Android apps during a car, 
 - **Trip Detection, Background Mode & Quick Settings**:
   - **Manual Control**: Start or stop from the app, the ongoing notification (**Stop session**), or the **Android Quick Settings** tile (Android 7.0+).
   - **Optional GPS Trip Detection**: Uses on-device GPS speed (with fused/Wi-Fi/cell fallback where GPS has no fix). Shows the overlay after sustained travel (`> 18 km/h`), keeps it briefly at stops (`120 s` grace window), and turns it off when stopped. Location never leaves your device.
+  - **Battery-Aware GPS**: While waiting for a trip, GPS stays off while the screen is off, and otherwise runs only for a few minutes after the phone's low-power motion sensor reports movement, plus a one-minute check every 15 minutes. During a trip it runs at full rate only when the markers follow your speed, and rarely while the screen is off. If you turn the screen on mid-ride, markers may appear with a short delay while GPS gets a fix. Phones without that sensor keep GPS on whenever the screen is on.
   - **Work in Background**: Keeps trip detection running after closing the app and restarts after a phone reboot or app update (automatically with `Allow all the time` location access, or via a one-tap resume notification; includes a battery-optimization exemption shortcut). Stopping the session turns background mode off.
 - **Customizable Interface & Languages**:
   - **Theme brightness**: **System theme**, **Light**, **Dark**, or **OLED black**.

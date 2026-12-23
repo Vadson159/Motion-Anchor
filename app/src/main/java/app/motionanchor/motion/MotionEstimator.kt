@@ -92,6 +92,8 @@ class MotionEstimator(context: Context, private val onMotion: (MotionVector) -> 
     private var started = false
     private var headingTracking = false
     private var headingRegistered = false
+    private var turnTracking = true
+    private var gyroscopeRegistered = false
     private var magneticDeclinationRad = 0f
 
     private var filteredX = 0f
@@ -257,7 +259,22 @@ class MotionEstimator(context: Context, private val onMotion: (MotionVector) -> 
     fun setHeadingTracking(enabled: Boolean) {
         if (headingTracking == enabled) return
         headingTracking = enabled
-        syncHeadingSensor()
+        syncOptionalSensors()
+    }
+
+    /** Enables or disables the gyroscope, which only the scrolling marker field needs. */
+    fun setTurnTracking(enabled: Boolean) {
+        if (turnTracking == enabled) return
+        turnTracking = enabled
+        syncOptionalSensors()
+        if (!enabled) resetTurnRates()
+    }
+
+    private fun resetTurnRates() {
+        lastGyroTsNs = 0L
+        filteredYawRate = 0f
+        filteredPitchRate = 0f
+        stillAccumSec = 0f
     }
 
     /** Sets local magnetic declination (radians, positive east of true north). */
@@ -408,19 +425,21 @@ class MotionEstimator(context: Context, private val onMotion: (MotionVector) -> 
         useRawAcceleration = !register(linearAccel)
         useGravityOrientation = !register(rotationVector)
         if (useRawAcceleration || useGravityOrientation) register(accelerometer)
-        register(gyroscope)
-        syncHeadingSensor()
+        syncOptionalSensors()
     }
 
-    private fun syncHeadingSensor() {
-        val sensor = geomagneticVector ?: return
-        val want = started && headingTracking
-        if (want && !headingRegistered) {
-            headingRegistered = sensorManager.registerListener(listener, sensor, HEADING_SAMPLING_PERIOD_US)
-        } else if (!want && headingRegistered) {
-            sensorManager.unregisterListener(listener, sensor)
-            headingRegistered = false
-        }
+    private fun syncOptionalSensors() {
+        gyroscopeRegistered = sync(gyroscope, gyroscopeRegistered, turnTracking, SAMPLING_PERIOD_US)
+        headingRegistered = sync(geomagneticVector, headingRegistered, headingTracking, HEADING_SAMPLING_PERIOD_US)
+    }
+
+    /** Brings one sensor in line with [wanted] and returns whether it is registered now. */
+    private fun sync(sensor: Sensor?, registered: Boolean, wanted: Boolean, periodUs: Int): Boolean {
+        val want = started && wanted
+        if (sensor == null || want == registered) return registered
+        if (want) return sensorManager.registerListener(listener, sensor, periodUs)
+        sensorManager.unregisterListener(listener, sensor)
+        return false
     }
 
     private fun register(sensor: Sensor?): Boolean =
@@ -429,19 +448,17 @@ class MotionEstimator(context: Context, private val onMotion: (MotionVector) -> 
     fun stop() {
         started = false
         headingRegistered = false
+        gyroscopeRegistered = false
         sensorManager.unregisterListener(listener)
         hasRotation = false
         hasGravity = false
         lastAccelTsNs = 0L
-        lastGyroTsNs = 0L
         filteredX = 0f
         filteredY = 0f
         filteredZ = 0f
         lastRollRadians = 0f
-        filteredYawRate = 0f
-        filteredPitchRate = 0f
         // Don't clear gx/gy/gzBias — bias is a hardware property; persist across stop/start.
-        stillAccumSec = 0f
+        resetTurnRates()
         lastAccelMagSq = 0f
         forward.reset()
         motion.x = 0f

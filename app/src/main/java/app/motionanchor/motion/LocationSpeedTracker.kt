@@ -23,7 +23,10 @@ internal class LocationSpeedTracker<T>(
     class Result(val speed: Float?, val bearingDegrees: Float? = null)
 
     private var anchor: Anchor<T>? = null
-    private var lastGpsSpeedAtMs = Long.MIN_VALUE
+
+    /** Time of the last fix whose measured GPS speed was accepted. */
+    var lastGpsSpeedAtMs = Long.MIN_VALUE
+        private set
 
     /**
      * Processes one location fix. Returns `null` when a coarser non-GPS fix should be ignored
