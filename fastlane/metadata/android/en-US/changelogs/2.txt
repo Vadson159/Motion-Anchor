@@ -1,0 +1,1 @@
+Lower battery use: GPS in trip detection now runs only when needed, a high refresh rate is requested only while markers move, and unused sensors and off-screen markers are skipped.
